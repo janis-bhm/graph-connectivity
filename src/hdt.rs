@@ -1,3 +1,5 @@
+use foundation::collections::slotvec::SlotVec;
+
 use crate::{EdgeId, EulerTourTree, Monoid, NodeId, Vertex};
 
 const MAX_LEVELS: usize = 24;
@@ -128,10 +130,8 @@ struct EdgeData {
 
 /// A fully dynamic connectivity structure using the HDT hierarchy of spanning forests.
 pub struct DynamicGraph<M: Monoid> {
-    vertices: Vec<Option<VertexData>>,
-    free_vertices: Vec<Vertex>,
-    edges: Vec<Option<EdgeData>>,
-    free_edges: Vec<EdgeId>,
+    vertices: SlotVec<VertexData>,
+    edges: SlotVec<EdgeData>,
     forests: Vec<Option<Forest<M>>>,
 }
 
@@ -146,30 +146,25 @@ impl<M: Monoid> DynamicGraph<M> {
         let mut forests = (0..MAX_LEVELS).map(|_| None).collect::<Vec<_>>();
         forests[0] = Some(Forest::Values(EulerTourTree::new()));
         Self {
-            vertices: Vec::new(),
-            free_vertices: Vec::new(),
-            edges: Vec::new(),
-            free_edges: Vec::new(),
+            vertices: SlotVec::new(),
+            edges: SlotVec::new(),
             forests,
         }
     }
 
     pub fn insert_vertex(&mut self, value: M) -> Vertex {
-        let vertex = self.free_vertices.pop().unwrap_or_else(|| {
-            Vertex::new(self.vertices.len() as u32).expect("vertex capacity exceeded")
-        });
-        let mut data = VertexData::new();
-        for level in 0..MAX_LEVELS {
-            if let Some(forest) = self.forests[level].as_mut() {
-                data.nodes[level] = Some(forest.new_vertex(vertex, value.clone()));
+        let forests = &mut self.forests;
+        let (_, vertex) = self.vertices.push_with(|index| {
+            let index = u32::try_from(index).expect("vertex capacity exceeded");
+            let vertex = Vertex::new(index).expect("vertex capacity exceeded");
+            let mut data = VertexData::new();
+            for level in 0..MAX_LEVELS {
+                if let Some(forest) = forests[level].as_mut() {
+                    data.nodes[level] = Some(forest.new_vertex(vertex, value.clone()));
+                }
             }
-        }
-        let index = vertex.get() as usize;
-        if index == self.vertices.len() {
-            self.vertices.push(Some(data));
-        } else {
-            self.vertices[index] = Some(data);
-        }
+            (data, vertex)
+        });
         vertex
     }
 
@@ -198,8 +193,9 @@ impl<M: Monoid> DynamicGraph<M> {
                 forest.free_vertex(node);
             }
         }
-        self.vertices[vertex.get() as usize] = None;
-        self.free_vertices.push(vertex);
+        self.vertices
+            .remove(vertex.get() as usize)
+            .expect("invalid or removed vertex");
     }
 
     pub fn insert_edge(&mut self, u: Vertex, v: Vertex) -> EdgeId {
@@ -229,8 +225,9 @@ impl<M: Monoid> DynamicGraph<M> {
         } else {
             self.detach_edge(edge, false);
         }
-        self.edges[edge.get() as usize] = None;
-        self.free_edges.push(edge);
+        self.edges
+            .remove(edge.get() as usize)
+            .expect("invalid or removed edge");
     }
 
     pub fn is_connected(&self, u: Vertex, v: Vertex) -> bool {
@@ -249,11 +246,11 @@ impl<M: Monoid> DynamicGraph<M> {
         self.remove_tree_edge(edge);
         let bridge = !self.is_connected(u, v);
         // Reinsert the same record and ID; the temporary deletion can rebalance levels.
-        self.edges[edge.get() as usize].as_mut().unwrap().level = 0;
-        self.edges[edge.get() as usize].as_mut().unwrap().is_tree = false;
-        self.edges[edge.get() as usize].as_mut().unwrap().half_edges = [None; MAX_LEVELS];
-        self.edges[edge.get() as usize].as_mut().unwrap().links =
-            [EdgeLinks::default(); MAX_LEVELS];
+        let data = self.edge_mut(edge);
+        data.level = 0;
+        data.is_tree = false;
+        data.half_edges = [None; MAX_LEVELS];
+        data.links = [EdgeLinks::default(); MAX_LEVELS];
         if u != v && !self.is_connected(u, v) {
             self.make_tree_edge(edge);
         } else {
@@ -275,24 +272,27 @@ impl<M: Monoid> DynamicGraph<M> {
             return;
         }
         let mut forest = Forest::Unit(EulerTourTree::new());
-        for (index, data) in self.vertices.iter_mut().enumerate() {
-            if let Some(data) = data {
-                let vertex = Vertex::new(index as u32).unwrap();
-                data.nodes[level] = Some(forest.new_vertex(vertex, M::identity()));
-            }
+        let vertices = self
+            .vertices
+            .iter()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for index in vertices {
+            let index = u32::try_from(index).expect("vertex capacity exceeded");
+            let vertex = Vertex::new(index).expect("vertex capacity exceeded");
+            let node = forest.new_vertex(vertex, M::identity());
+            self.vertices.get_mut(index as usize).unwrap().nodes[level] = Some(node);
         }
         self.forests[level] = Some(forest);
     }
 
     fn alloc_edge(&mut self, edge: EdgeData) -> EdgeId {
-        if let Some(id) = self.free_edges.pop() {
-            self.edges[id.get() as usize] = Some(edge);
-            id
-        } else {
-            let id = EdgeId::new(self.edges.len() as u32).expect("edge capacity exceeded");
-            self.edges.push(Some(edge));
-            id
-        }
+        let (_, edge_id) = self.edges.push_with(|index| {
+            let index = u32::try_from(index).expect("edge capacity exceeded");
+            let edge_id = EdgeId::new(index).expect("edge capacity exceeded");
+            (edge, edge_id)
+        });
+        edge_id
     }
 
     fn make_tree_edge(&mut self, edge: EdgeId) {
@@ -368,7 +368,7 @@ impl<M: Monoid> DynamicGraph<M> {
             candidates.sort_unstable();
             candidates.dedup();
             for candidate in candidates {
-                if self.edges[candidate.get() as usize].is_none()
+                if self.edges.get(candidate.get() as usize).is_none()
                     || self.edge(candidate).level != current_level
                     || self.edge(candidate).is_tree
                 {
@@ -548,26 +548,26 @@ impl<M: Monoid> DynamicGraph<M> {
     }
 
     fn vertex(&self, vertex: Vertex) -> &VertexData {
-        self.vertices[vertex.get() as usize]
-            .as_ref()
+        self.vertices
+            .get(vertex.get() as usize)
             .expect("invalid or removed vertex")
     }
 
     fn vertex_mut(&mut self, vertex: Vertex) -> &mut VertexData {
-        self.vertices[vertex.get() as usize]
-            .as_mut()
+        self.vertices
+            .get_mut(vertex.get() as usize)
             .expect("invalid or removed vertex")
     }
 
     fn edge(&self, edge: EdgeId) -> &EdgeData {
-        self.edges[edge.get() as usize]
-            .as_ref()
+        self.edges
+            .get(edge.get() as usize)
             .expect("invalid or removed edge")
     }
 
     fn edge_mut(&mut self, edge: EdgeId) -> &mut EdgeData {
-        self.edges[edge.get() as usize]
-            .as_mut()
+        self.edges
+            .get_mut(edge.get() as usize)
             .expect("invalid or removed edge")
     }
 }

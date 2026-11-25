@@ -1,4 +1,4 @@
-use foundation::num::NonMaxU32;
+use foundation::{collections::slotvec::SlotVec, num::NonMaxU32};
 
 use crate::{Monoid, Vertex};
 
@@ -29,8 +29,7 @@ struct Node<M> {
 
 /// A treap-backed Euler-tour forest. Each tree is stored as a cyclic tour sequence.
 pub struct EulerTourTree<M: Monoid> {
-    nodes: Vec<Option<Node<M>>>,
-    free: Vec<NodeId>,
+    nodes: SlotVec<Node<M>>,
     next_priority: u32,
 }
 
@@ -43,8 +42,7 @@ impl<M: Monoid> Default for EulerTourTree<M> {
 impl<M: Monoid> EulerTourTree<M> {
     pub fn new() -> Self {
         Self {
-            nodes: Vec::new(),
-            free: Vec::new(),
+            nodes: SlotVec::new(),
             next_priority: 0x9e37_79b9,
         }
     }
@@ -154,63 +152,48 @@ impl<M: Monoid> EulerTourTree<M> {
         let priority = self.next_priority;
         self.next_priority = self.next_priority.wrapping_add(0x9e37_79b9);
         let priority = Self::mix_priority(priority);
-        let id = if let Some(id) = self.free.pop() {
-            self.nodes[id.get() as usize] = Some(Node {
-                vertex,
-                fold: value.clone(),
-                value,
-                left: None,
-                right: None,
-                parent: None,
-                priority,
-                node_count: 1,
-                vertex_count: u32::from(vertex.is_some()),
-                has_tree_edge: false,
-                has_nontree_edge: false,
-                subtree_has_tree_edge: false,
-                subtree_has_nontree_edge: false,
-            });
-            id
-        } else {
-            let id = NodeId(
-                NonMaxU32::new(self.nodes.len() as u32)
-                    .expect("Euler-tour node capacity exceeds NonMaxU32"),
-            );
-            self.nodes.push(Some(Node {
-                vertex,
-                fold: value.clone(),
-                value,
-                left: None,
-                right: None,
-                parent: None,
-                priority,
-                node_count: 1,
-                vertex_count: u32::from(vertex.is_some()),
-                has_tree_edge: false,
-                has_nontree_edge: false,
-                subtree_has_tree_edge: false,
-                subtree_has_nontree_edge: false,
-            }));
-            id
-        };
+        let (_, id) = self.nodes.push_with(|index| {
+            let index = u32::try_from(index).expect("Euler-tour node capacity exceeds NonMaxU32");
+            let id =
+                NodeId(NonMaxU32::new(index).expect("Euler-tour node capacity exceeds NonMaxU32"));
+            (
+                Node {
+                    vertex,
+                    fold: value.clone(),
+                    value,
+                    left: None,
+                    right: None,
+                    parent: None,
+                    priority,
+                    node_count: 1,
+                    vertex_count: u32::from(vertex.is_some()),
+                    has_tree_edge: false,
+                    has_nontree_edge: false,
+                    subtree_has_tree_edge: false,
+                    subtree_has_nontree_edge: false,
+                },
+                id,
+            )
+        });
         self.update(id);
         id
     }
 
     fn free_node(&mut self, id: NodeId) {
-        self.nodes[id.get() as usize] = None;
-        self.free.push(id);
+        self.nodes
+            .remove(id.get() as usize)
+            .expect("invalid or freed Euler-tour node");
     }
 
     fn node(&self, id: NodeId) -> &Node<M> {
-        self.nodes[id.get() as usize]
-            .as_ref()
+        self.nodes
+            .get(id.get() as usize)
             .expect("invalid or freed Euler-tour node")
     }
 
     fn node_mut(&mut self, id: NodeId) -> &mut Node<M> {
-        self.nodes[id.get() as usize]
-            .as_mut()
+        self.nodes
+            .get_mut(id.get() as usize)
             .expect("invalid or freed Euler-tour node")
     }
 
