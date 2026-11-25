@@ -11,6 +11,28 @@ impl NodeId {
     }
 }
 
+#[derive(Copy, Clone, Default)]
+struct NodeFlags(u8);
+
+impl NodeFlags {
+    const TREE_EDGE: Self = Self(1 << 0);
+    const NONTREE_EDGE: Self = Self(1 << 1);
+    const SUBTREE_TREE_EDGE: Self = Self(1 << 2);
+    const SUBTREE_NONTREE_EDGE: Self = Self(1 << 3);
+
+    fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+
+    fn set(&mut self, flag: Self, has: bool) {
+        if has {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+    }
+}
+
 struct Node<M> {
     vertex: Option<Vertex>,
     value: M,
@@ -20,10 +42,7 @@ struct Node<M> {
     priority: u32,
     node_count: u32,
     vertex_count: u32,
-    has_tree_edge: bool,
-    has_nontree_edge: bool,
-    subtree_has_tree_edge: bool,
-    subtree_has_nontree_edge: bool,
+    flags: NodeFlags,
     fold: M,
 }
 
@@ -167,10 +186,7 @@ impl<M: Monoid> EulerTourTree<M> {
                     priority,
                     node_count: 1,
                     vertex_count: u32::from(vertex.is_some()),
-                    has_tree_edge: false,
-                    has_nontree_edge: false,
-                    subtree_has_tree_edge: false,
-                    subtree_has_nontree_edge: false,
+                    flags: NodeFlags::default(),
                 },
                 id,
             )
@@ -218,8 +234,8 @@ impl<M: Monoid> EulerTourTree<M> {
                 node.right,
                 node.value.clone(),
                 u32::from(node.vertex.is_some()),
-                node.has_tree_edge,
-                node.has_nontree_edge,
+                node.flags.contains(NodeFlags::TREE_EDGE),
+                node.flags.contains(NodeFlags::NONTREE_EDGE),
             )
         };
         let left_fold = left.map_or_else(M::identity, |left| self.node(left).fold.clone());
@@ -230,17 +246,32 @@ impl<M: Monoid> EulerTourTree<M> {
             + right.map_or(0, |right| self.node(right).vertex_count);
         let node_count = self.subtree_size(left) + 1 + self.subtree_size(right);
         let subtree_has_tree_edge = own_tree
-            || left.is_some_and(|left| self.node(left).subtree_has_tree_edge)
-            || right.is_some_and(|right| self.node(right).subtree_has_tree_edge);
+            || left
+                .is_some_and(|left| self.node(left).flags.contains(NodeFlags::SUBTREE_TREE_EDGE))
+            || right.is_some_and(|right| {
+                self.node(right)
+                    .flags
+                    .contains(NodeFlags::SUBTREE_TREE_EDGE)
+            });
         let subtree_has_nontree_edge = own_nontree
-            || left.is_some_and(|left| self.node(left).subtree_has_nontree_edge)
-            || right.is_some_and(|right| self.node(right).subtree_has_nontree_edge);
+            || left.is_some_and(|left| {
+                self.node(left)
+                    .flags
+                    .contains(NodeFlags::SUBTREE_NONTREE_EDGE)
+            })
+            || right.is_some_and(|right| {
+                self.node(right)
+                    .flags
+                    .contains(NodeFlags::SUBTREE_NONTREE_EDGE)
+            });
         let node = self.node_mut(id);
         node.fold = fold;
         node.node_count = node_count;
         node.vertex_count = vertex_count;
-        node.subtree_has_tree_edge = subtree_has_tree_edge;
-        node.subtree_has_nontree_edge = subtree_has_nontree_edge;
+        node.flags
+            .set(NodeFlags::SUBTREE_TREE_EDGE, subtree_has_tree_edge);
+        node.flags
+            .set(NodeFlags::SUBTREE_NONTREE_EDGE, subtree_has_nontree_edge);
     }
 
     fn merge(&mut self, left: Option<NodeId>, right: Option<NodeId>) -> Option<NodeId> {
@@ -347,11 +378,12 @@ impl<M: Monoid> EulerTourTree<M> {
     }
 
     fn set_edge_flag(&mut self, node: NodeId, has: bool, is_tree: bool) {
-        if is_tree {
-            self.node_mut(node).has_tree_edge = has;
+        let flag = if is_tree {
+            NodeFlags::TREE_EDGE
         } else {
-            self.node_mut(node).has_nontree_edge = has;
-        }
+            NodeFlags::NONTREE_EDGE
+        };
+        self.node_mut(node).flags.set(flag, has);
         let mut current = Some(node);
         while let Some(id) = current {
             self.update(id);
@@ -360,29 +392,25 @@ impl<M: Monoid> EulerTourTree<M> {
     }
 
     fn find_flagged_vertex(&self, root: NodeId, is_tree: bool) -> Option<Vertex> {
-        let has_flag = |node: &Node<M>| {
-            if is_tree {
-                node.subtree_has_tree_edge
-            } else {
-                node.subtree_has_nontree_edge
-            }
+        let (own_flag, subtree_flag) = if is_tree {
+            (NodeFlags::TREE_EDGE, NodeFlags::SUBTREE_TREE_EDGE)
+        } else {
+            (NodeFlags::NONTREE_EDGE, NodeFlags::SUBTREE_NONTREE_EDGE)
         };
+        let has_subtree_flag = |node: &Node<M>| node.flags.contains(subtree_flag);
         let mut current = root;
         loop {
             let node = self.node(current);
-            if let Some(left) = node.left.filter(|left| has_flag(self.node(*left))) {
+            if let Some(left) = node.left.filter(|left| has_subtree_flag(self.node(*left))) {
                 current = left;
                 continue;
             }
-            let own_flag = if is_tree {
-                node.has_tree_edge
-            } else {
-                node.has_nontree_edge
-            };
-            if own_flag {
+            if node.flags.contains(own_flag) {
                 return node.vertex;
             }
-            current = node.right.filter(|right| has_flag(self.node(*right)))?;
+            current = node
+                .right
+                .filter(|right| has_subtree_flag(self.node(*right)))?;
         }
     }
 
