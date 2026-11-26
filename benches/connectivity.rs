@@ -593,7 +593,7 @@ fn main() {
         Scenario::new("small", 100, 400, 1_000, 50, 1_000, 100),
         Scenario::new("large", 1_000, 4_000, 1_000, 50, 1_000, 100),
         Scenario::new("xl", 10_000, 40_000, 1_000, 50, 1_000, 100),
-        Scenario::new("xxl", 100_000, 400_000, 200, 20, 1_000, 20),
+        Scenario::new("xxl", 100_000, 400_000, 1_000, 50, 1_000, 100),
     ] {
         run_scenario(scenario);
     }
