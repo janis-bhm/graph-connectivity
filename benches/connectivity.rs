@@ -444,43 +444,51 @@ fn run_scenario(scenario: Scenario) {
     );
     println!(
         "{:<12} {:>12} {:>14} {:>16} {:>18} {:>16} {:>18}",
-        "metric",
-        "ours_ms",
-        "petgraph_ms",
-        "ours_bytes",
-        "petgraph_bytes",
-        "ours_peak",
-        "petgraph_peak"
+        "metric", "ours", "petgraph", "ours_bytes", "petgraph_bytes", "ours_peak", "petgraph_peak"
     );
+    println!("time units: build is ms total; other rows are us per operation");
     print_row(
         "build",
         our_build,
         pet_build,
-        Some(our_memory.net_bytes),
-        Some(pet_memory.net_bytes),
-        Some(our_memory.peak_bytes),
-        Some(pet_memory.peak_bytes),
+        None,
+        Some(MemoryColumns {
+            ours_bytes: our_memory.net_bytes,
+            petgraph_bytes: pet_memory.net_bytes,
+            ours_peak: our_memory.peak_bytes,
+            petgraph_peak: pet_memory.peak_bytes,
+        }),
     );
-    print_row("query", our_query, pet_query, None, None, None, None);
+    print_row(
+        "query",
+        our_query,
+        pet_query,
+        Some(scenario.queries.len()),
+        None,
+    );
     print_row(
         "components",
         our_components,
         pet_components,
-        None,
-        None,
-        None,
+        Some(scenario.sources.len()),
         None,
     );
-    print_row("updates", our_updates, pet_updates, None, None, None, None);
-    print_row("bridges", our_bridges, pet_bridges, None, None, None, None);
+    print_row(
+        "updates",
+        our_updates,
+        pet_updates,
+        Some(scenario.updates.len()),
+        None,
+    );
+    print_row(
+        "bridges",
+        our_bridges,
+        pet_bridges,
+        Some(scenario.bridge_query_count),
+        None,
+    );
     println!(
         "bridge method: DynamicGraph per-edge query; petgraph full O(V + E) recomputation per query"
-    );
-    let bridge_query_divisor = scenario.bridge_query_count.max(1) as f64;
-    println!(
-        "bridge per-query: ours {:.3} us; petgraph {:.3} us",
-        our_bridges.as_secs_f64() * 1_000_000.0 / bridge_query_divisor,
-        pet_bridges.as_secs_f64() * 1_000_000.0 / bridge_query_divisor
     );
 
     let edge_divisor = scenario.m.max(1) as f64;
@@ -499,14 +507,19 @@ fn run_scenario(scenario: Scenario) {
     );
 }
 
+struct MemoryColumns {
+    ours_bytes: i128,
+    petgraph_bytes: i128,
+    ours_peak: usize,
+    petgraph_peak: usize,
+}
+
 fn print_row(
     metric: &str,
     ours: Duration,
     petgraph: Duration,
-    our_bytes: Option<i128>,
-    petgraph_bytes: Option<i128>,
-    our_peak: Option<usize>,
-    petgraph_peak: Option<usize>,
+    operation_count: Option<usize>,
+    memory: Option<MemoryColumns>,
 ) {
     fn show<T: std::fmt::Display>(value: Option<T>) -> String {
         value.map_or_else(|| "-".to_owned(), |value| value.to_string())
@@ -515,13 +528,20 @@ fn print_row(
     println!(
         "{:<12} {:>12.3} {:>14.3} {:>16} {:>18} {:>16} {:>18}",
         metric,
-        elapsed_ms(ours),
-        elapsed_ms(petgraph),
-        show(our_bytes),
-        show(petgraph_bytes),
-        show(our_peak),
-        show(petgraph_peak)
+        display_time(ours, operation_count),
+        display_time(petgraph, operation_count),
+        show(memory.as_ref().map(|columns| columns.ours_bytes)),
+        show(memory.as_ref().map(|columns| columns.petgraph_bytes)),
+        show(memory.as_ref().map(|columns| columns.ours_peak)),
+        show(memory.as_ref().map(|columns| columns.petgraph_peak))
     );
+}
+
+fn display_time(duration: Duration, operation_count: Option<usize>) -> f64 {
+    match operation_count {
+        None => elapsed_ms(duration),
+        Some(count) => duration.as_secs_f64() * 1_000_000.0 / count.max(1) as f64,
+    }
 }
 
 fn ratio(numerator: Duration, denominator: Duration) -> f64 {
