@@ -1,3 +1,6 @@
+#![feature(allocator_api)]
+#![allow(stable_features)]
+
 use foundation::num::NonMaxU32;
 
 mod ett;

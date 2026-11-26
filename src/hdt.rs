@@ -1,15 +1,17 @@
+use std::alloc::{Allocator, Global};
+
 use foundation::collections::slotvec::SlotVec;
 
 use crate::{EdgeId, EulerTourTree, Monoid, NodeId, Vertex};
 
 const MAX_LEVELS: usize = 24;
 
-enum Forest<M: Monoid> {
-    Values(EulerTourTree<M>),
-    Unit(EulerTourTree<()>),
+enum Forest<M: Monoid, A: Allocator> {
+    Values(EulerTourTree<M, A>),
+    Unit(EulerTourTree<(), A>),
 }
 
-impl<M: Monoid> Forest<M> {
+impl<M: Monoid, A: Allocator> Forest<M, A> {
     fn new_vertex(&mut self, vertex: Vertex, value: M) -> NodeId {
         match self {
             Self::Values(tree) => tree.alloc_vertex(vertex, value),
@@ -129,27 +131,58 @@ struct EdgeData {
 }
 
 /// A fully dynamic connectivity structure using the HDT hierarchy of spanning forests.
-pub struct DynamicGraph<M: Monoid> {
-    vertices: SlotVec<VertexData>,
-    edges: SlotVec<EdgeData>,
-    forests: Vec<Option<Forest<M>>>,
+pub struct DynamicGraph<M: Monoid, A: Allocator + Clone = Global> {
+    alloc: A,
+    vertices: SlotVec<VertexData, usize, A>,
+    edges: SlotVec<EdgeData, usize, A>,
+    forests: Vec<Option<Forest<M, A>>>,
 }
 
-impl<M: Monoid> Default for DynamicGraph<M> {
+impl<M: Monoid, A: Allocator + Clone + Default> Default for DynamicGraph<M, A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<M: Monoid> DynamicGraph<M> {
+impl<M: Monoid, A: Allocator + Clone + Default> DynamicGraph<M, A> {
     pub fn new() -> Self {
+        Self::new_in(A::default())
+    }
+}
+
+impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
+    pub fn new_in(alloc: A) -> Self {
         let mut forests = (0..MAX_LEVELS).map(|_| None).collect::<Vec<_>>();
-        forests[0] = Some(Forest::Values(EulerTourTree::new()));
+        forests[0] = Some(Forest::Values(EulerTourTree::new_in(alloc.clone())));
         Self {
-            vertices: SlotVec::new(),
-            edges: SlotVec::new(),
+            alloc: alloc.clone(),
+            vertices: SlotVec::new_in(alloc.clone()),
+            edges: SlotVec::new_in(alloc.clone()),
             forests,
         }
+    }
+
+    pub fn component_of(&self, vertex: Vertex) -> std::vec::Vec<Vertex> {
+        self.forest(0).vertices(self.node(vertex, 0))
+    }
+
+    fn ensure_level(&mut self, level: usize) {
+        if self.forests[level].is_some() {
+            return;
+        }
+        let mut forest = Forest::Unit(EulerTourTree::new_in(self.alloc.clone()));
+        let vertices = self
+            .vertices
+            .iter()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for index in vertices {
+            let index = u32::try_from(index).expect("vertex capacity exceeded");
+            let vertex = Vertex::new(index).expect("vertex capacity exceeded");
+            let node = forest.new_vertex(vertex, M::identity());
+            self.vertices.get_mut(index as usize).unwrap().nodes[level] = Some(node);
+        }
+        self.forests[level] = Some(forest);
     }
 
     pub fn insert_vertex(&mut self, value: M) -> Vertex {
@@ -259,31 +292,8 @@ impl<M: Monoid> DynamicGraph<M> {
         bridge
     }
 
-    pub fn component_of(&self, vertex: Vertex) -> Vec<Vertex> {
-        self.forest(0).vertices(self.node(vertex, 0))
-    }
-
     pub fn fold(&self, vertex: Vertex) -> M {
         self.forest(0).fold(self.node(vertex, 0))
-    }
-
-    fn ensure_level(&mut self, level: usize) {
-        if self.forests[level].is_some() {
-            return;
-        }
-        let mut forest = Forest::Unit(EulerTourTree::new());
-        let vertices = self
-            .vertices
-            .iter()
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        for index in vertices {
-            let index = u32::try_from(index).expect("vertex capacity exceeded");
-            let vertex = Vertex::new(index).expect("vertex capacity exceeded");
-            let node = forest.new_vertex(vertex, M::identity());
-            self.vertices.get_mut(index as usize).unwrap().nodes[level] = Some(node);
-        }
-        self.forests[level] = Some(forest);
     }
 
     fn alloc_edge(&mut self, edge: EdgeData) -> EdgeId {
@@ -537,7 +547,7 @@ impl<M: Monoid> DynamicGraph<M> {
         }
     }
 
-    fn forest(&self, level: usize) -> &Forest<M> {
+    fn forest(&self, level: usize) -> &Forest<M, A> {
         self.forests[level]
             .as_ref()
             .expect("unallocated forest level")

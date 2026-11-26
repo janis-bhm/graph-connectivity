@@ -1,3 +1,5 @@
+use std::alloc::{Allocator, Global};
+
 use foundation::{collections::slotvec::SlotVec, num::NonMaxU32};
 
 use crate::{Monoid, Vertex};
@@ -47,25 +49,36 @@ struct Node<M> {
 }
 
 /// A treap-backed Euler-tour forest. Each tree is stored as a cyclic tour sequence.
-pub struct EulerTourTree<M: Monoid> {
-    nodes: SlotVec<Node<M>>,
+pub struct EulerTourTree<M: Monoid, A: Allocator = Global> {
+    nodes: SlotVec<Node<M>, usize, A>,
     next_priority: u32,
 }
 
-impl<M: Monoid> Default for EulerTourTree<M> {
+impl<M: Monoid, A: Allocator + Default> Default for EulerTourTree<M, A> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<M: Monoid> EulerTourTree<M> {
+impl<M: Monoid, A: Allocator + Default> EulerTourTree<M, A> {
     pub fn new() -> Self {
         Self {
-            nodes: SlotVec::new(),
+            nodes: SlotVec::default(),
             next_priority: 0x9e37_79b9,
         }
     }
+}
 
+impl<M: Monoid, A: Allocator + Clone> EulerTourTree<M, A> {
+    pub fn new_in(alloc: A) -> Self {
+        Self {
+            nodes: SlotVec::new_in(alloc),
+            next_priority: 0x9e37_79b9,
+        }
+    }
+}
+
+impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
     pub fn alloc_vertex(&mut self, v: Vertex, value: M) -> NodeId {
         self.alloc_node(Some(v), value)
     }
@@ -145,7 +158,7 @@ impl<M: Monoid> EulerTourTree<M> {
         self.node(self.root_of(node)).fold.clone()
     }
 
-    pub fn component_of(&self, node: NodeId) -> Vec<Vertex> {
+    pub fn component_of(&self, node: NodeId) -> std::vec::Vec<Vertex> {
         let mut vertices = Vec::with_capacity(self.size_of(node) as usize);
         self.collect_vertices(self.root_of(node), &mut vertices);
         vertices
