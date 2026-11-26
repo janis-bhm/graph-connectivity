@@ -5,3 +5,10 @@ edition = "2024"
 
 [dependencies]
 foundation = { path = "/var/code/rust/foundation/crates/foundation" }
+
+[dev-dependencies]
+petgraph = "=0.8.3"
+
+[[bench]]
+name = "connectivity"
+harness = false
