@@ -74,15 +74,9 @@ impl<M: Monoid, A: Allocator + Clone> EulerTourTree<M, A> {
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
-        let mut tree = Self::new_in(alloc);
-        // SlotVec has no reserve operation, so seed and pop slots to retain its allocation.
-        let nodes: Vec<_> = (0..capacity)
-            .map(|_| tree.alloc_node(None, M::identity()))
-            .collect();
-        for node in nodes.into_iter().rev() {
-            tree.free_node(node);
+        Self {
+            nodes: SlotVec::with_capacity_in(capacity, alloc),
         }
-        tree
     }
 }
 
@@ -111,7 +105,9 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
                 .last()
                 .is_some_and(|&top| Self::priority(top) < Self::priority(id))
             {
-                last = stack.pop();
+                let popped = stack.pop().expect("stack was just checked");
+                last = Some(popped);
+                self.update(popped);
             }
             if let Some(left) = last {
                 self.node_mut(id).left = Some(left);
@@ -124,20 +120,7 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
             stack.push(id);
         }
 
-        let root = stack[0];
-        let mut traversal = Vec::with_capacity(nodes.len());
-        let mut pending = vec![root];
-        while let Some(id) = pending.pop() {
-            traversal.push(id);
-            let node = self.node(id);
-            if let Some(left) = node.left {
-                pending.push(left);
-            }
-            if let Some(right) = node.right {
-                pending.push(right);
-            }
-        }
-        for id in traversal.into_iter().rev() {
+        for &id in stack.iter().rev() {
             self.update(id);
         }
     }
@@ -179,11 +162,13 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
 
         // Isolate both half-edges. The middle segment is one resulting tour, while
         // the sequence wrapping around the old tour becomes the other.
-        let first_rank = self.rank(e_uv);
-        let second_rank = self.rank(e_vu);
-        let rest = if first_rank < second_rank { e_vu } else { e_uv };
-        let first_rank = first_rank.min(second_rank);
-        let second_rank = self.rank(rest);
+        let rank_a = self.rank(e_uv);
+        let rank_b = self.rank(e_vu);
+        let (first_rank, second_rank) = if rank_a < rank_b {
+            (rank_a, rank_b)
+        } else {
+            (rank_b, rank_a)
+        };
 
         let (before, tail) = self.split(Some(root), first_rank);
         let (_, after_first) = self.split(tail, 1);
@@ -314,17 +299,17 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
     }
 
     fn update(&mut self, id: NodeId) {
-        let (left, right, value, own_count, own_tree, own_nontree) = {
+        let (left, right, own_count, own_tree, own_nontree) = {
             let node = self.node(id);
             (
                 node.left,
                 node.right,
-                node.value.clone(),
                 u32::from(node.vertex.is_some()),
                 node.flags.contains(NodeFlags::TREE_EDGE),
                 node.flags.contains(NodeFlags::NONTREE_EDGE),
             )
         };
+        let value = self.node(id).value.clone();
         let left_fold = left.map_or_else(M::identity, |left| self.node(left).fold.clone());
         let right_fold = right.map_or_else(M::identity, |right| self.node(right).fold.clone());
         let fold = left_fold.combine(&value).combine(&right_fold);
@@ -458,10 +443,7 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
         let root = self.root_of(node);
         let rank = self.rank(node);
         let (before, rest) = self.split(Some(root), rank);
-        let (middle, after) = self.split(rest, 1);
-        debug_assert_eq!(middle, Some(node));
-        let suffix = self.merge(middle, after);
-        self.merge(suffix, before)
+        self.merge(rest, before)
     }
 
     fn set_edge_flag(&mut self, node: NodeId, has: bool, is_tree: bool) {

@@ -7,39 +7,28 @@ use crate::{EdgeId, EulerTourTree, Monoid, NodeId, Vertex};
 const MAX_LEVELS: usize = 24;
 
 struct UnionFind {
-    parents: Vec<usize>,
-    sizes: Vec<usize>,
-}
-
-fn reserve_slotvec<T, A: Allocator>(
-    slots: &mut SlotVec<T, usize, A>,
-    capacity: usize,
-    mut item: impl FnMut() -> T,
-) {
-    for _ in 0..capacity {
-        slots.push(item());
-    }
-    // Removing in reverse keeps the free list empty and preserves the reserved allocation.
-    for index in (0..capacity).rev() {
-        slots
-            .remove(index)
-            .expect("newly reserved slot must be occupied");
-    }
+    parents: Vec<u32>,
+    sizes: Vec<u32>,
 }
 
 impl UnionFind {
     fn new(vertices: usize) -> Self {
         Self {
-            parents: (0..vertices).collect(),
+            parents: (0..vertices)
+                .map(|vertex| u32::try_from(vertex).expect("vertex capacity exceeded"))
+                .collect(),
             sizes: vec![1; vertices],
         }
     }
 
     fn find(&mut self, vertex: usize) -> usize {
-        if self.parents[vertex] != vertex {
-            self.parents[vertex] = self.find(self.parents[vertex]);
+        let mut current = u32::try_from(vertex).expect("vertex capacity exceeded");
+        while self.parents[current as usize] != current {
+            let parent = self.parents[current as usize];
+            self.parents[current as usize] = self.parents[parent as usize];
+            current = self.parents[current as usize];
         }
-        self.parents[vertex]
+        current as usize
     }
 
     fn union(&mut self, a: usize, b: usize) -> bool {
@@ -51,7 +40,7 @@ impl UnionFind {
         if self.sizes[a_root] < self.sizes[b_root] {
             std::mem::swap(&mut a_root, &mut b_root);
         }
-        self.parents[b_root] = a_root;
+        self.parents[b_root] = u32::try_from(a_root).expect("vertex capacity exceeded");
         self.sizes[a_root] += self.sizes[b_root];
         true
     }
@@ -112,6 +101,20 @@ impl<M: Monoid, A: Allocator> Forest<M, A> {
         }
     }
 
+    fn find_vertex_with_tree_edge(&self, node: NodeId) -> Option<Vertex> {
+        match self {
+            Self::Values(tree) => tree.find_vertex_with_tree_edge(node),
+            Self::Unit(tree) => tree.find_vertex_with_tree_edge(node),
+        }
+    }
+
+    fn find_vertex_with_nontree_edge(&self, node: NodeId) -> Option<Vertex> {
+        match self {
+            Self::Values(tree) => tree.find_vertex_with_nontree_edge(node),
+            Self::Unit(tree) => tree.find_vertex_with_nontree_edge(node),
+        }
+    }
+
     fn fold(&self, node: NodeId) -> M {
         match self {
             Self::Values(tree) => tree.fold(node),
@@ -162,12 +165,6 @@ struct SideLinks {
 }
 
 #[derive(Copy, Clone, Default)]
-struct EdgeLinks {
-    tree: [SideLinks; 2],
-    nontree: [SideLinks; 2],
-}
-
-#[derive(Copy, Clone, Default)]
 struct IncidentLists {
     tree: Option<LinkRef>,
     nontree: Option<LinkRef>,
@@ -199,7 +196,7 @@ struct EdgeData {
     v: Vertex,
     level: u8,
     is_tree: bool,
-    links: EdgeLinks,
+    links: [SideLinks; 2],
 }
 
 struct LevelForest<M: Monoid, A: Allocator> {
@@ -280,20 +277,10 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             vertices,
             edges,
         ));
-        let mut vertex_slots = SlotVec::new_in(alloc.clone());
-        reserve_slotvec(&mut vertex_slots, vertices, || ());
-        let mut edge_slots = SlotVec::new_in(alloc.clone());
-        reserve_slotvec(&mut edge_slots, edges, || EdgeData {
-            u: Vertex::new(0).expect("zero is a valid vertex ID"),
-            v: Vertex::new(0).expect("zero is a valid vertex ID"),
-            level: 0,
-            is_tree: false,
-            links: EdgeLinks::default(),
-        });
         Self {
             alloc: alloc.clone(),
-            vertices: vertex_slots,
-            edges: edge_slots,
+            vertices: SlotVec::with_capacity_in(vertices, alloc.clone()),
+            edges: SlotVec::with_capacity_in(edges, alloc.clone()),
             forests,
         }
     }
@@ -351,7 +338,7 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
                 v,
                 level: 0,
                 is_tree,
-                links: EdgeLinks::default(),
+                links: [SideLinks::default(); 2],
             });
             edge_ids.push(edge);
             if is_tree {
@@ -378,7 +365,6 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
                 let reference = LinkRef::new(edge, side);
                 graph.set_side_links(
                     reference,
-                    is_tree,
                     SideLinks {
                         prev: None,
                         next: head,
@@ -387,7 +373,7 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
                 if let Some(head) = head {
                     let mut links = graph.side_links(head);
                     links.prev = Some(reference);
-                    graph.set_side_links(head, is_tree, links);
+                    graph.set_side_links(head, links);
                 }
                 let lists = graph.vertex_lists_mut(vertex, 0);
                 if is_tree {
@@ -526,7 +512,7 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             v,
             level: 0,
             is_tree: false,
-            links: EdgeLinks::default(),
+            links: [SideLinks::default(); 2],
         });
         let joins_components = u != v && !self.is_connected(u, v);
         if joins_components {
@@ -568,7 +554,7 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
         let data = self.edge_mut(edge);
         data.level = 0;
         data.is_tree = false;
-        data.links = EdgeLinks::default();
+        data.links = [SideLinks::default(); 2];
         if u != v && !self.is_connected(u, v) {
             self.make_tree_edge(edge);
         } else {
@@ -632,15 +618,15 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             let u_size = self.forests[current_level].as_ref().unwrap().size(u_node);
             let v_size = self.forests[current_level].as_ref().unwrap().size(v_node);
             let smaller_node = if u_size <= v_size { u_node } else { v_node };
-            let vertices = self.forests[current_level]
-                .as_ref()
-                .unwrap()
-                .vertices(smaller_node);
 
             if current_level + 1 < MAX_LEVELS {
                 self.ensure_level(current_level + 1);
-                for vertex in &vertices {
-                    while let Some(reference) = self.vertex_lists(*vertex, current_level).tree {
+                while let Some(vertex) = self.forests[current_level]
+                    .as_ref()
+                    .unwrap()
+                    .find_vertex_with_tree_edge(smaller_node)
+                {
+                    while let Some(reference) = self.vertex_lists(vertex, current_level).tree {
                         let promoted = reference.edge();
                         self.move_edge_level(promoted, current_level + 1, true);
                         let (a, b) = (self.edge(promoted).u, self.edge(promoted).v);
@@ -657,54 +643,68 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
                 }
             }
 
-            let mut candidates = Vec::new();
-            for vertex in &vertices {
-                let mut cursor = self.vertex_lists(*vertex, current_level).nontree;
-                while let Some(reference) = cursor {
-                    candidates.push(reference.edge());
-                    cursor = self.side_links(reference).next;
-                }
-            }
-            candidates.sort_unstable();
-            candidates.dedup();
-            for candidate in candidates {
-                if self.edges.get(candidate.get() as usize).is_none()
-                    || usize::from(self.edge(candidate).level) != current_level
-                    || self.edge(candidate).is_tree
-                {
-                    continue;
-                }
-                let (a, b) = (self.edge(candidate).u, self.edge(candidate).v);
-                self.ensure_vertex_level(a, current_level, M::identity());
-                self.ensure_vertex_level(b, current_level, M::identity());
-                let a_node = self.node(a, current_level);
-                let b_node = self.node(b, current_level);
-                if !self.forests[current_level]
+            if current_level + 1 < MAX_LEVELS {
+                while let Some(vertex) = self.forests[current_level]
                     .as_ref()
                     .unwrap()
-                    .connected(a_node, b_node)
+                    .find_vertex_with_nontree_edge(smaller_node)
                 {
-                    self.detach_edge(candidate, false);
-                    self.edge_mut(candidate).is_tree = true;
-                    self.attach_edge(candidate, true);
-                    for forest_level in 0..=current_level {
-                        self.ensure_vertex_level(a, forest_level, M::identity());
-                        self.ensure_vertex_level(b, forest_level, M::identity());
-                        let a_node = self.node(a, forest_level);
-                        let b_node = self.node(b, forest_level);
-                        let halves = self.forests[forest_level]
-                            .as_mut()
-                            .unwrap()
-                            .link(a_node, b_node);
-                        self.set_tree_half_edges(candidate, forest_level, halves);
+                    while let Some(reference) = self.vertex_lists(vertex, current_level).nontree {
+                        let candidate = reference.edge();
+                        if self.try_promote_nontree_edge(candidate, current_level) {
+                            return;
+                        }
+                        self.move_edge_level(candidate, current_level + 1, false);
                     }
-                    return;
                 }
-                if current_level + 1 < MAX_LEVELS {
-                    self.move_edge_level(candidate, current_level + 1, false);
+            } else {
+                // At the highest level, connected edges cannot be moved upward to clear flags.
+                let vertices = self.forests[current_level]
+                    .as_ref()
+                    .unwrap()
+                    .vertices(smaller_node);
+                for vertex in vertices {
+                    let mut cursor = self.vertex_lists(vertex, current_level).nontree;
+                    while let Some(reference) = cursor {
+                        cursor = self.side_links(reference).next;
+                        if self.try_promote_nontree_edge(reference.edge(), current_level) {
+                            return;
+                        }
+                    }
                 }
             }
         }
+    }
+
+    fn try_promote_nontree_edge(&mut self, edge: EdgeId, level: usize) -> bool {
+        let (a, b) = (self.edge(edge).u, self.edge(edge).v);
+        self.ensure_vertex_level(a, level, M::identity());
+        self.ensure_vertex_level(b, level, M::identity());
+        let a_node = self.node(a, level);
+        let b_node = self.node(b, level);
+        if self.forests[level]
+            .as_ref()
+            .unwrap()
+            .connected(a_node, b_node)
+        {
+            return false;
+        }
+
+        self.detach_edge(edge, false);
+        self.edge_mut(edge).is_tree = true;
+        self.attach_edge(edge, true);
+        for forest_level in 0..=level {
+            self.ensure_vertex_level(a, forest_level, M::identity());
+            self.ensure_vertex_level(b, forest_level, M::identity());
+            let a_node = self.node(a, forest_level);
+            let b_node = self.node(b, forest_level);
+            let halves = self.forests[forest_level]
+                .as_mut()
+                .unwrap()
+                .link(a_node, b_node);
+            self.set_tree_half_edges(edge, forest_level, halves);
+        }
+        true
     }
 
     fn move_edge_level(&mut self, edge: EdgeId, to: usize, is_tree: bool) {
@@ -729,7 +729,6 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             let reference = LinkRef::new(edge, side);
             self.set_side_links(
                 reference,
-                is_tree,
                 SideLinks {
                     prev: None,
                     next: old_head,
@@ -738,7 +737,7 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             if let Some(old) = old_head {
                 let mut links = self.side_links(old);
                 links.prev = Some(reference);
-                self.set_side_links(old, is_tree, links);
+                self.set_side_links(old, links);
             }
             let lists = self.vertex_lists_mut(vertex, level);
             if is_tree {
@@ -775,7 +774,7 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             if let Some(prev) = links.prev {
                 let mut previous = self.side_links(prev);
                 previous.next = links.next;
-                self.set_side_links(prev, is_tree, previous);
+                self.set_side_links(prev, previous);
             } else {
                 let lists = self.vertex_lists_mut(vertex, level);
                 if is_tree {
@@ -787,9 +786,9 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
             if let Some(next) = links.next {
                 let mut following = self.side_links(next);
                 following.prev = links.prev;
-                self.set_side_links(next, is_tree, following);
+                self.set_side_links(next, following);
             }
-            self.set_side_links(reference, is_tree, SideLinks::default());
+            self.set_side_links(reference, SideLinks::default());
             let empty = if is_tree {
                 self.vertex_lists(vertex, level).tree.is_none()
             } else {
@@ -830,21 +829,11 @@ impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
     }
 
     fn side_links(&self, reference: LinkRef) -> SideLinks {
-        let edge = self.edge(reference.edge());
-        if edge.is_tree {
-            edge.links.tree[reference.side()]
-        } else {
-            edge.links.nontree[reference.side()]
-        }
+        self.edge(reference.edge()).links[reference.side()]
     }
 
-    fn set_side_links(&mut self, reference: LinkRef, is_tree: bool, value: SideLinks) {
-        let links = &mut self.edge_mut(reference.edge()).links;
-        if is_tree {
-            links.tree[reference.side()] = value;
-        } else {
-            links.nontree[reference.side()] = value;
-        }
+    fn set_side_links(&mut self, reference: LinkRef, value: SideLinks) {
+        self.edge_mut(reference.edge()).links[reference.side()] = value;
     }
 
     fn forest(&self, level: usize) -> &Forest<M, A> {
