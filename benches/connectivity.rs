@@ -9,6 +9,8 @@ use petgraph::algo::{bridges, has_path_connecting};
 use petgraph::graph::{NodeIndex, UnGraph};
 use petgraph::visit::{Dfs, EdgeRef};
 
+const UPDATE_PASSES: usize = 5;
+
 struct CountingAllocator;
 
 #[derive(Clone, Copy)]
@@ -260,7 +262,7 @@ fn elapsed_ms(duration: Duration) -> f64 {
 fn run_scenario(scenario: Scenario) {
     let mut our_slots = vec![None; scenario.slot_count];
     // from_graph returns both handle vectors inside the measured scope; retain them for its memory result.
-    let ((mut ours, our_build, our_vertices, initial_edge_ids), our_memory) =
+    let ((mut ours, our_build, mut our_vertices, initial_edge_ids), our_memory) =
         measured("ours-build", || {
             let start = Instant::now();
             let (graph, vertices, edge_ids) = build_ours(&scenario);
@@ -277,6 +279,11 @@ fn run_scenario(scenario: Scenario) {
         let graph = build_petgraph(&scenario, &mut pet_vertices, &mut pet_endpoints);
         (graph, start.elapsed())
     });
+
+    // Preserve the post-build state before either update table or graph is mutated.
+    let our_slots_initial = our_slots.clone();
+    let pet_endpoints_initial = pet_endpoints.clone();
+    let petgraph_initial = petgraph.clone();
 
     for &(u, v) in scenario.queries.iter().take(32) {
         let expected = has_path_connecting(&petgraph, pet_vertices[u], pet_vertices[v], None);
@@ -329,37 +336,68 @@ fn run_scenario(scenario: Scenario) {
     black_box(pet_component_size);
     let pet_components = start.elapsed();
 
-    let start = Instant::now();
-    for update in &scenario.updates {
-        match *update {
-            Update::Insert { slot, u, v } => {
-                our_slots[slot] = Some(ours.insert_edge(our_vertices[u], our_vertices[v]));
-            }
-            Update::Remove { slot } => {
-                ours.remove_edge(our_slots[slot].take().expect("live edge slot"));
-            }
-        }
-    }
-    let our_updates = start.elapsed();
+    let insert_count = scenario
+        .updates
+        .iter()
+        .filter(|update| matches!(update, Update::Insert { .. }))
+        .count();
+    let mut our_updates = Duration::MAX;
+    let mut pet_updates = Duration::MAX;
 
-    let start = Instant::now();
-    for update in &scenario.updates {
-        match *update {
-            Update::Insert { slot, u, v } => {
-                let a = pet_vertices[u];
-                let b = pet_vertices[v];
-                petgraph.add_edge(a, b, ());
-                pet_endpoints[slot] = (a, b);
-            }
-            Update::Remove { slot } => {
-                let (a, b) = pet_endpoints[slot];
-                // Graph may move its last edge into the removed index; endpoint lookup avoids stale indices.
-                let edge = petgraph.find_edge(a, b).expect("matching live edge");
-                petgraph.remove_edge(edge).expect("edge found above");
+    // Min over passes avoids one-time allocation and first-touch costs, reporting steady-state
+    // per-op time. Rebuilds, clones, table restores, and petgraph capacity reservation are untimed.
+    for _ in 0..UPDATE_PASSES {
+        our_slots = our_slots_initial.clone();
+        pet_endpoints = pet_endpoints_initial.clone();
+
+        let (mut pass_ours, pass_our_vertices, pass_edge_ids) = build_ours(&scenario);
+        for (slot, edge_id) in pass_edge_ids.into_iter().enumerate() {
+            our_slots[slot] = Some(edge_id);
+        }
+
+        let mut pass_petgraph = petgraph_initial.clone();
+        // A cloned Graph's Vec capacity matches its length; reserve inserts outside the timer.
+        pass_petgraph.reserve_edges(insert_count);
+
+        let start = Instant::now();
+        for update in &scenario.updates {
+            match *update {
+                Update::Insert { slot, u, v } => {
+                    our_slots[slot] =
+                        Some(pass_ours.insert_edge(pass_our_vertices[u], pass_our_vertices[v]));
+                }
+                Update::Remove { slot } => {
+                    pass_ours.remove_edge(our_slots[slot].take().expect("live edge slot"));
+                }
             }
         }
+        our_updates = our_updates.min(start.elapsed());
+
+        let start = Instant::now();
+        for update in &scenario.updates {
+            match *update {
+                Update::Insert { slot, u, v } => {
+                    let a = pet_vertices[u];
+                    let b = pet_vertices[v];
+                    pass_petgraph.add_edge(a, b, ());
+                    pet_endpoints[slot] = (a, b);
+                }
+                Update::Remove { slot } => {
+                    let (a, b) = pet_endpoints[slot];
+                    // Graph may move its last edge into the removed index; endpoint lookup avoids stale indices.
+                    let edge = pass_petgraph.find_edge(a, b).expect("matching live edge");
+                    pass_petgraph.remove_edge(edge).expect("edge found above");
+                }
+            }
+        }
+        pet_updates = pet_updates.min(start.elapsed());
+
+        // Leave the last pass's post-update graphs and tables for the bridge phase.
+        ours = pass_ours;
+        our_vertices = pass_our_vertices;
+        petgraph = pass_petgraph;
     }
-    let pet_updates = start.elapsed();
+    debug_assert_eq!(our_vertices.len(), scenario.n);
 
     // Both implementations query the same random subset of the live edges after all updates.
     let live_slots = our_slots
@@ -446,7 +484,9 @@ fn run_scenario(scenario: Scenario) {
         "{:<12} {:>12} {:>14} {:>16} {:>18} {:>16} {:>18}",
         "metric", "ours", "petgraph", "ours_bytes", "petgraph_bytes", "ours_peak", "petgraph_peak"
     );
-    println!("time units: build is ms total; other rows are us per operation");
+    println!(
+        "time units: build is ms total; query/components/bridges are us per operation (single pass); updates are us per operation (min over {UPDATE_PASSES} passes)"
+    );
     print_row(
         "build",
         our_build,
@@ -553,7 +593,7 @@ fn main() {
         Scenario::new("small", 100, 400, 1_000, 50, 1_000, 100),
         Scenario::new("large", 1_000, 4_000, 1_000, 50, 1_000, 100),
         Scenario::new("xl", 10_000, 40_000, 1_000, 50, 1_000, 100),
-        Scenario::new("xxl", 100_000, 400_000, 200, 20, 200, 20),
+        Scenario::new("xxl", 100_000, 400_000, 200, 20, 1_000, 20),
     ] {
         run_scenario(scenario);
     }
