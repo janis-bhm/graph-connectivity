@@ -41,7 +41,6 @@ struct Node<M> {
     left: Option<NodeId>,
     right: Option<NodeId>,
     parent: Option<NodeId>,
-    priority: u32,
     node_count: u32,
     vertex_count: u32,
     flags: NodeFlags,
@@ -51,7 +50,6 @@ struct Node<M> {
 /// A treap-backed Euler-tour forest. Each tree is stored as a cyclic tour sequence.
 pub struct EulerTourTree<M: Monoid, A: Allocator = Global> {
     nodes: SlotVec<Node<M>, usize, A>,
-    next_priority: u32,
 }
 
 impl<M: Monoid, A: Allocator + Default> Default for EulerTourTree<M, A> {
@@ -64,7 +62,6 @@ impl<M: Monoid, A: Allocator + Default> EulerTourTree<M, A> {
     pub fn new() -> Self {
         Self {
             nodes: SlotVec::default(),
-            next_priority: 0x9e37_79b9,
         }
     }
 }
@@ -73,7 +70,6 @@ impl<M: Monoid, A: Allocator + Clone> EulerTourTree<M, A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             nodes: SlotVec::new_in(alloc),
-            next_priority: 0x9e37_79b9,
         }
     }
 }
@@ -181,9 +177,6 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
     }
 
     fn alloc_node(&mut self, vertex: Option<Vertex>, value: M) -> NodeId {
-        let priority = self.next_priority;
-        self.next_priority = self.next_priority.wrapping_add(0x9e37_79b9);
-        let priority = Self::mix_priority(priority);
         let (_, id) = self.nodes.push_with(|index| {
             let index = u32::try_from(index).expect("Euler-tour node capacity exceeds NonMaxU32");
             let id =
@@ -196,7 +189,6 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
                     left: None,
                     right: None,
                     parent: None,
-                    priority,
                     node_count: 1,
                     vertex_count: u32::from(vertex.is_some()),
                     flags: NodeFlags::default(),
@@ -226,8 +218,9 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
             .expect("invalid or freed Euler-tour node")
     }
 
-    fn mix_priority(mut value: u32) -> u32 {
+    fn priority(id: NodeId) -> u32 {
         // A small deterministic integer mixer gives stable, well-distributed treap priorities.
+        let mut value = id.get();
         value ^= value >> 16;
         value = value.wrapping_mul(0x7feb_352d);
         value ^= value >> 15;
@@ -290,7 +283,7 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
     fn merge(&mut self, left: Option<NodeId>, right: Option<NodeId>) -> Option<NodeId> {
         let result = match (left, right) {
             (None, tree) | (tree, None) => tree,
-            (Some(left), Some(right)) if self.node(left).priority >= self.node(right).priority => {
+            (Some(left), Some(right)) if Self::priority(left) >= Self::priority(right) => {
                 let old_right = self.node_mut(left).right.take();
                 if let Some(child) = old_right {
                     self.node_mut(child).parent = None;
