@@ -6,6 +6,57 @@ use crate::{EdgeId, EulerTourTree, Monoid, NodeId, Vertex};
 
 const MAX_LEVELS: usize = 24;
 
+struct UnionFind {
+    parents: Vec<usize>,
+    sizes: Vec<usize>,
+}
+
+fn reserve_slotvec<T, A: Allocator>(
+    slots: &mut SlotVec<T, usize, A>,
+    capacity: usize,
+    mut item: impl FnMut() -> T,
+) {
+    for _ in 0..capacity {
+        slots.push(item());
+    }
+    // Removing in reverse keeps the free list empty and preserves the reserved allocation.
+    for index in (0..capacity).rev() {
+        slots
+            .remove(index)
+            .expect("newly reserved slot must be occupied");
+    }
+}
+
+impl UnionFind {
+    fn new(vertices: usize) -> Self {
+        Self {
+            parents: (0..vertices).collect(),
+            sizes: vec![1; vertices],
+        }
+    }
+
+    fn find(&mut self, vertex: usize) -> usize {
+        if self.parents[vertex] != vertex {
+            self.parents[vertex] = self.find(self.parents[vertex]);
+        }
+        self.parents[vertex]
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let mut a_root = self.find(a);
+        let mut b_root = self.find(b);
+        if a_root == b_root {
+            return false;
+        }
+        if self.sizes[a_root] < self.sizes[b_root] {
+            std::mem::swap(&mut a_root, &mut b_root);
+        }
+        self.parents[b_root] = a_root;
+        self.sizes[a_root] += self.sizes[b_root];
+        true
+    }
+}
+
 enum Forest<M: Monoid, A: Allocator> {
     Values(EulerTourTree<M, A>),
     Unit(EulerTourTree<(), A>),
@@ -81,6 +132,27 @@ impl<M: Monoid, A: Allocator> Forest<M, A> {
             Self::Unit(tree) => tree.set_has_nontree_edge(node, value),
         }
     }
+
+    fn set_build_flag(&mut self, node: NodeId, value: bool, is_tree: bool) {
+        match self {
+            Self::Values(tree) => tree.set_edge_flag_without_update(node, value, is_tree),
+            Self::Unit(tree) => tree.set_edge_flag_without_update(node, value, is_tree),
+        }
+    }
+
+    fn alloc_tour_edge_node(&mut self) -> NodeId {
+        match self {
+            Self::Values(tree) => tree.alloc_tour_edge_node(),
+            Self::Unit(tree) => tree.alloc_tour_edge_node(),
+        }
+    }
+
+    fn build_tour_from_slice(&mut self, nodes: &[NodeId]) {
+        match self {
+            Self::Values(tree) => tree.build_tour_from_slice(nodes),
+            Self::Unit(tree) => tree.build_tour_from_slice(nodes),
+        }
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -139,11 +211,15 @@ struct LevelForest<M: Monoid, A: Allocator> {
 
 impl<M: Monoid, A: Allocator + Clone> LevelForest<M, A> {
     fn new(forest: Forest<M, A>, alloc: A) -> Self {
+        Self::with_capacity(forest, alloc, 0, 0)
+    }
+
+    fn with_capacity(forest: Forest<M, A>, alloc: A, vertices: usize, edges: usize) -> Self {
         Self {
             forest,
-            vertex_nodes: Vec::new_in(alloc.clone()),
-            vertex_lists: Vec::new_in(alloc.clone()),
-            half_edges: Vec::new_in(alloc),
+            vertex_nodes: Vec::with_capacity_in(vertices, alloc.clone()),
+            vertex_lists: Vec::with_capacity_in(vertices, alloc.clone()),
+            half_edges: Vec::with_capacity_in(edges, alloc),
         }
     }
 }
@@ -180,21 +256,198 @@ impl<M: Monoid, A: Allocator + Clone + Default> DynamicGraph<M, A> {
     pub fn new() -> Self {
         Self::new_in(A::default())
     }
+
+    pub fn with_capacity(vertices: usize, edges: usize) -> Self {
+        Self::with_capacity_in(vertices, edges, A::default())
+    }
 }
 
 impl<M: Monoid, A: Allocator + Clone> DynamicGraph<M, A> {
     pub fn new_in(alloc: A) -> Self {
+        Self::with_capacity_in(0, 0, alloc)
+    }
+
+    pub fn with_capacity_in(vertices: usize, edges: usize, alloc: A) -> Self {
         let mut forests = (0..MAX_LEVELS).map(|_| None).collect::<Vec<_>>();
-        forests[0] = Some(LevelForest::new(
-            Forest::Values(EulerTourTree::new_in(alloc.clone())),
+        let tour_capacity =
+            vertices.saturating_add(edges.min(vertices.saturating_sub(1)).saturating_mul(2));
+        forests[0] = Some(LevelForest::with_capacity(
+            Forest::Values(EulerTourTree::with_capacity_in(
+                tour_capacity,
+                alloc.clone(),
+            )),
             alloc.clone(),
+            vertices,
+            edges,
         ));
+        let mut vertex_slots = SlotVec::new_in(alloc.clone());
+        reserve_slotvec(&mut vertex_slots, vertices, || ());
+        let mut edge_slots = SlotVec::new_in(alloc.clone());
+        reserve_slotvec(&mut edge_slots, edges, || EdgeData {
+            u: Vertex::new(0).expect("zero is a valid vertex ID"),
+            v: Vertex::new(0).expect("zero is a valid vertex ID"),
+            level: 0,
+            is_tree: false,
+            links: EdgeLinks::default(),
+        });
         Self {
             alloc: alloc.clone(),
-            vertices: SlotVec::new_in(alloc.clone()),
-            edges: SlotVec::new_in(alloc.clone()),
+            vertices: vertex_slots,
+            edges: edge_slots,
             forests,
         }
+    }
+
+    pub fn from_graph(
+        values: impl IntoIterator<Item = M>,
+        edges: impl IntoIterator<Item = (usize, usize)>,
+    ) -> (Self, Vec<Vertex>, Vec<EdgeId>)
+    where
+        A: Default,
+    {
+        Self::from_graph_in(values, edges, A::default())
+    }
+
+    pub fn from_graph_in(
+        values: impl IntoIterator<Item = M>,
+        edges: impl IntoIterator<Item = (usize, usize)>,
+        alloc: A,
+    ) -> (Self, Vec<Vertex>, Vec<EdgeId>) {
+        let values = values.into_iter().collect::<Vec<_>>();
+        let edge_pairs = edges.into_iter().collect::<Vec<_>>();
+        let mut union_find = UnionFind::new(values.len());
+        let mut tree_edges = Vec::with_capacity(edge_pairs.len());
+        for &(u, v) in &edge_pairs {
+            assert!(
+                u < values.len() && v < values.len(),
+                "edge endpoint out of range"
+            );
+            tree_edges.push(u != v && union_find.union(u, v));
+        }
+
+        let mut graph = Self::with_capacity_in(values.len(), edge_pairs.len(), alloc);
+        let mut vertices = Vec::with_capacity(values.len());
+        {
+            let level_zero = graph.forests[0].as_mut().unwrap();
+            for (index, value) in values.into_iter().enumerate() {
+                let vertex = Vertex::new(u32::try_from(index).expect("vertex capacity exceeded"))
+                    .expect("vertex capacity exceeded");
+                let (_, stored) = graph.vertices.push_with(|_| ((), vertex));
+                debug_assert_eq!(stored, vertex);
+                let node = level_zero.new_vertex(vertex, value);
+                level_zero.vertex_nodes.push(Some(node));
+                level_zero.vertex_lists.push(IncidentLists::default());
+                vertices.push(vertex);
+            }
+        }
+
+        let mut edge_ids = Vec::with_capacity(edge_pairs.len());
+        let mut adjacency = vec![Vec::<(usize, EdgeId)>::new(); vertices.len()];
+        for ((u, v), is_tree) in edge_pairs.into_iter().zip(tree_edges) {
+            let u = vertices[u];
+            let v = vertices[v];
+            let edge = graph.alloc_edge(EdgeData {
+                u,
+                v,
+                level: 0,
+                is_tree,
+                links: EdgeLinks::default(),
+            });
+            edge_ids.push(edge);
+            if is_tree {
+                adjacency[u.get() as usize].push((v.get() as usize, edge));
+                adjacency[v.get() as usize].push((u.get() as usize, edge));
+                let first = graph.forests[0].as_mut().unwrap().alloc_tour_edge_node();
+                let second = graph.forests[0].as_mut().unwrap().alloc_tour_edge_node();
+                graph.set_tree_half_edges(edge, 0, (first, second));
+            }
+        }
+
+        // Build level-zero incident lists and own flags without triggering incremental updates.
+        for &edge in &edge_ids {
+            let is_tree = graph.edge(edge).is_tree;
+            let (u, v) = (graph.edge(edge).u, graph.edge(edge).v);
+            let count = if u == v { 1 } else { 2 };
+            for side in 0..count {
+                let vertex = if side == 0 { u } else { v };
+                let head = if is_tree {
+                    graph.vertex_lists(vertex, 0).tree
+                } else {
+                    graph.vertex_lists(vertex, 0).nontree
+                };
+                let reference = LinkRef::new(edge, side);
+                graph.set_side_links(
+                    reference,
+                    is_tree,
+                    SideLinks {
+                        prev: None,
+                        next: head,
+                    },
+                );
+                if let Some(head) = head {
+                    let mut links = graph.side_links(head);
+                    links.prev = Some(reference);
+                    graph.set_side_links(head, is_tree, links);
+                }
+                let lists = graph.vertex_lists_mut(vertex, 0);
+                if is_tree {
+                    lists.tree = Some(reference);
+                } else {
+                    lists.nontree = Some(reference);
+                }
+                if head.is_none() {
+                    let node = graph.node(vertex, 0);
+                    graph.forests[0]
+                        .as_mut()
+                        .unwrap()
+                        .set_build_flag(node, true, is_tree);
+                }
+            }
+        }
+
+        // Iterative DFS emits the cyclic Euler sequence for each spanning-tree component.
+        let mut visited = vec![false; vertices.len()];
+        for root in 0..vertices.len() {
+            if visited[root] {
+                continue;
+            }
+            visited[root] = true;
+            let root_node = graph.node(vertices[root], 0);
+            let mut tour = vec![root_node];
+            let mut frames = vec![(root, 0usize, None::<NodeId>)];
+            while let Some((vertex, next, _)) = frames.last_mut() {
+                if *next == adjacency[*vertex].len() {
+                    let (_, _, return_node) = frames.pop().unwrap();
+                    if let Some(return_node) = return_node {
+                        tour.push(return_node);
+                    }
+                    continue;
+                }
+                let (neighbor, edge) = adjacency[*vertex][*next];
+                *next += 1;
+                if visited[neighbor] {
+                    continue;
+                }
+                visited[neighbor] = true;
+                let (first, second) =
+                    graph.forests[0].as_ref().unwrap().half_edges[edge.get() as usize].unwrap();
+                let data = graph.edge(edge);
+                let (outward, inward) = if data.u.get() as usize == *vertex {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                tour.push(outward);
+                tour.push(graph.node(vertices[neighbor], 0));
+                frames.push((neighbor, 0, Some(inward)));
+            }
+            graph.forests[0]
+                .as_mut()
+                .unwrap()
+                .build_tour_from_slice(&tour);
+        }
+
+        (graph, vertices, edge_ids)
     }
 
     pub fn component_of(&self, vertex: Vertex) -> std::vec::Vec<Vertex> {
@@ -761,6 +1014,94 @@ mod tests {
         assert_eq!(sorted_component(&graph, vertices[0]), vec![0, 2, 4]);
         assert_eq!(sorted_component(&graph, vertices[3]), vec![1, 3]);
         assert_eq!(graph.fold(vertices[4]), Sum(9));
+    }
+
+    #[test]
+    fn bulk_build_matches_incremental_graph_and_mutations() {
+        let values = (1..=6).map(Sum).collect::<Vec<_>>();
+        let input_edges = vec![(0, 1), (1, 2), (2, 0), (2, 3), (3, 4), (3, 4), (5, 5)];
+        let (mut bulk, vertices, mut bulk_edges) =
+            DynamicGraph::<Sum>::from_graph(values.clone(), input_edges.clone());
+        let mut incremental = DynamicGraph::<Sum>::new();
+        let incremental_vertices = values
+            .into_iter()
+            .map(|value| incremental.insert_vertex(value))
+            .collect::<Vec<_>>();
+        let mut incremental_edges = input_edges
+            .into_iter()
+            .map(|(u, v)| incremental.insert_edge(incremental_vertices[u], incremental_vertices[v]))
+            .collect::<Vec<_>>();
+        let mut active_bulk = vec![true; bulk_edges.len()];
+
+        assert_eq!(vertices, incremental_vertices);
+        assert_eq!(bulk_edges, incremental_edges);
+        assert_graphs_match(
+            &mut bulk,
+            &mut incremental,
+            &vertices,
+            &bulk_edges,
+            &active_bulk,
+        );
+
+        bulk.remove_edge(bulk_edges[5]);
+        incremental.remove_edge(incremental_edges[5]);
+        active_bulk[5] = false;
+        bulk.remove_edge(bulk_edges[2]);
+        incremental.remove_edge(incremental_edges[2]);
+        active_bulk[2] = false;
+        assert_graphs_match(
+            &mut bulk,
+            &mut incremental,
+            &vertices,
+            &bulk_edges,
+            &active_bulk,
+        );
+
+        let bulk_added = bulk.insert_edge(vertices[4], vertices[5]);
+        let incremental_added = incremental.insert_edge(vertices[4], vertices[5]);
+        assert_eq!(bulk_added, incremental_added);
+        bulk_edges.push(bulk_added);
+        incremental_edges.push(incremental_added);
+        active_bulk.push(true);
+        assert_graphs_match(
+            &mut bulk,
+            &mut incremental,
+            &vertices,
+            &bulk_edges,
+            &active_bulk,
+        );
+
+        bulk.remove_edge(bulk_edges[3]);
+        incremental.remove_edge(incremental_edges[3]);
+        active_bulk[3] = false;
+        assert_graphs_match(
+            &mut bulk,
+            &mut incremental,
+            &vertices,
+            &bulk_edges,
+            &active_bulk,
+        );
+    }
+
+    fn assert_graphs_match(
+        bulk: &mut DynamicGraph<Sum>,
+        incremental: &mut DynamicGraph<Sum>,
+        vertices: &[Vertex],
+        edges: &[EdgeId],
+        active: &[bool],
+    ) {
+        for &u in vertices {
+            assert_eq!(bulk.fold(u), incremental.fold(u));
+            assert_eq!(sorted_component(bulk, u), sorted_component(incremental, u));
+            for &v in vertices {
+                assert_eq!(bulk.is_connected(u, v), incremental.is_connected(u, v));
+            }
+        }
+        for (&edge, &is_active) in edges.iter().zip(active) {
+            if is_active {
+                assert_eq!(bulk.is_bridge(edge), incremental.is_bridge(edge));
+            }
+        }
     }
 
     #[test]

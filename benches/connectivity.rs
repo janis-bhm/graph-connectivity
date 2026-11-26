@@ -231,19 +231,8 @@ impl Scenario {
     }
 }
 
-fn build_ours(
-    scenario: &Scenario,
-    vertices: &mut Vec<Vertex>,
-    slots: &mut [Option<EdgeId>],
-) -> DynamicGraph<()> {
-    let mut graph = DynamicGraph::<()>::new();
-    for _ in 0..scenario.n {
-        vertices.push(graph.insert_vertex(()));
-    }
-    for (slot, &(u, v)) in scenario.initial_edges.iter().enumerate() {
-        slots[slot] = Some(graph.insert_edge(vertices[u], vertices[v]));
-    }
-    graph
+fn build_ours(scenario: &Scenario) -> (DynamicGraph<()>, Vec<Vertex>, Vec<EdgeId>) {
+    DynamicGraph::<()>::from_graph(vec![(); scenario.n], scenario.initial_edges.clone())
 }
 
 fn build_petgraph(
@@ -269,14 +258,17 @@ fn elapsed_ms(duration: Duration) -> f64 {
 }
 
 fn run_scenario(scenario: Scenario) {
-    // Benchmark-side handle tables are preallocated so the memory scope measures graph storage.
-    let mut our_vertices = Vec::with_capacity(scenario.n);
     let mut our_slots = vec![None; scenario.slot_count];
-    let ((mut ours, our_build), our_memory) = measured("ours-build", || {
-        let start = Instant::now();
-        let graph = build_ours(&scenario, &mut our_vertices, &mut our_slots);
-        (graph, start.elapsed())
-    });
+    // from_graph returns both handle vectors inside the measured scope; retain them for its memory result.
+    let ((mut ours, our_build, our_vertices, initial_edge_ids), our_memory) =
+        measured("ours-build", || {
+            let start = Instant::now();
+            let (graph, vertices, edge_ids) = build_ours(&scenario);
+            (graph, start.elapsed(), vertices, edge_ids)
+        });
+    for (slot, edge_id) in initial_edge_ids.iter().copied().enumerate() {
+        our_slots[slot] = Some(edge_id);
+    }
 
     let mut pet_vertices = Vec::with_capacity(scenario.n);
     let mut pet_endpoints = vec![(NodeIndex::new(0), NodeIndex::new(0)); scenario.slot_count];

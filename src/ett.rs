@@ -72,9 +72,76 @@ impl<M: Monoid, A: Allocator + Clone> EulerTourTree<M, A> {
             nodes: SlotVec::new_in(alloc),
         }
     }
+
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
+        let mut tree = Self::new_in(alloc);
+        // SlotVec has no reserve operation, so seed and pop slots to retain its allocation.
+        let nodes: Vec<_> = (0..capacity)
+            .map(|_| tree.alloc_node(None, M::identity()))
+            .collect();
+        for node in nodes.into_iter().rev() {
+            tree.free_node(node);
+        }
+        tree
+    }
 }
 
 impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
+    pub(crate) fn alloc_tour_edge_node(&mut self) -> NodeId {
+        self.alloc_node(None, M::identity())
+    }
+
+    /// Builds the treap for an existing in-order tour in linear time.
+    pub(crate) fn build_tour_from_slice(&mut self, nodes: &[NodeId]) {
+        if nodes.is_empty() {
+            return;
+        }
+
+        // A monotone stack constructs the max-priority Cartesian tree in sequence order.
+        let mut stack = Vec::with_capacity(nodes.len());
+        for &id in nodes {
+            {
+                let node = self.node_mut(id);
+                node.left = None;
+                node.right = None;
+                node.parent = None;
+            }
+            let mut last = None;
+            while stack
+                .last()
+                .is_some_and(|&top| Self::priority(top) < Self::priority(id))
+            {
+                last = stack.pop();
+            }
+            if let Some(left) = last {
+                self.node_mut(id).left = Some(left);
+                self.node_mut(left).parent = Some(id);
+            }
+            if let Some(&parent) = stack.last() {
+                self.node_mut(parent).right = Some(id);
+                self.node_mut(id).parent = Some(parent);
+            }
+            stack.push(id);
+        }
+
+        let root = stack[0];
+        let mut traversal = Vec::with_capacity(nodes.len());
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            traversal.push(id);
+            let node = self.node(id);
+            if let Some(left) = node.left {
+                pending.push(left);
+            }
+            if let Some(right) = node.right {
+                pending.push(right);
+            }
+        }
+        for id in traversal.into_iter().rev() {
+            self.update(id);
+        }
+    }
+
     pub fn alloc_vertex(&mut self, v: Vertex, value: M) -> NodeId {
         self.alloc_node(Some(v), value)
     }
@@ -166,6 +233,20 @@ impl<M: Monoid, A: Allocator> EulerTourTree<M, A> {
 
     pub fn set_has_nontree_edge(&mut self, v_node: NodeId, has: bool) {
         self.set_edge_flag(v_node, has, false);
+    }
+
+    pub(crate) fn set_edge_flag_without_update(
+        &mut self,
+        v_node: NodeId,
+        has: bool,
+        is_tree: bool,
+    ) {
+        let flag = if is_tree {
+            NodeFlags::TREE_EDGE
+        } else {
+            NodeFlags::NONTREE_EDGE
+        };
+        self.node_mut(v_node).flags.set(flag, has);
     }
 
     pub fn find_vertex_with_tree_edge(&self, root: NodeId) -> Option<Vertex> {
